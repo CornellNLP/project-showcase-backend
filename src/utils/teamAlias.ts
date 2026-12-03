@@ -23,6 +23,16 @@ export function baseTeamAliasFromName(teamName: string): string {
   return sanitizeTeamNameForAliasSegment(teamName);
 }
 
+/**
+ * Case-insensitive key persisted as `Team.nameKey`.
+ *
+ * The database unique index on this column is what makes duplicate-name
+ * protection atomic; the service-level check alone is check-then-create.
+ */
+export function normalizeTeamNameKey(teamName: string): string {
+  return teamName.toLowerCase().trim();
+}
+
 async function allocateUniqueAliasForTeamColumn(
   db: Db,
   base: string,

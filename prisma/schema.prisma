@@ -75,6 +75,7 @@ model CourseOffering {
 model Team {
   id           Int      @id @default(autoincrement())
   name         String   @unique
+  nameKey      String   @unique @default("")
   alias        String?  @unique
   hallOfFame   Boolean  @default(false)
   createdAt    DateTime @default(now())
