@@ -13,8 +13,10 @@ vi.mock('../../src/projects/containerService.js', () => ({
 
 vi.mock('../../src/prisma.js', () => ({ prisma: prismaMock }));
 
+import { ConflictError } from '../../src/utils/AppError.js';
 import {
   checkTeamNameExists,
+  createTeamWithMembers,
   deleteTeamWithCleanup,
 } from '../../src/teams/teamService.js';
 
@@ -38,6 +40,49 @@ describe('teamService', () => {
     ]);
 
     await expect(checkTeamNameExists('unique', 1)).resolves.toBe(false);
+  });
+});
+
+describe('createTeamWithMembers', () => {
+  beforeEach(() => {
+    resetPrismaMockFns();
+  });
+
+  it('rejects a duplicate name before creating', async () => {
+    vi.mocked(prismaMock.team.findMany as Mock).mockResolvedValue([
+      { id: 1, name: 'Cornell Coders' },
+    ]);
+
+    await expect(
+      createTeamWithMembers('cornell coders', 1, []),
+    ).rejects.toBeInstanceOf(ConflictError);
+    expect(prismaMock.team.create).not.toHaveBeenCalled();
+  });
+
+  it('maps a lost unique-constraint race to 409', async () => {
+    vi.mocked(prismaMock.team.findMany as Mock).mockResolvedValue([]);
+    vi.mocked(prismaMock.team.findFirst as Mock).mockResolvedValue(null);
+    vi.mocked(prismaMock.team.create as Mock).mockRejectedValue({
+      code: 'P2002',
+      meta: { target: ['nameKey'] },
+    });
+
+    await expect(
+      createTeamWithMembers('Race Team', 1, []),
+    ).rejects.toBeInstanceOf(ConflictError);
+  });
+
+  it('maps an alias collision to a 409 alias message', async () => {
+    vi.mocked(prismaMock.team.findMany as Mock).mockResolvedValue([]);
+    vi.mocked(prismaMock.team.findFirst as Mock).mockResolvedValue(null);
+    vi.mocked(prismaMock.team.create as Mock).mockRejectedValue({
+      code: 'P2002',
+      meta: { target: ['alias'] },
+    });
+
+    await expect(
+      createTeamWithMembers('Alias Race', 1, []),
+    ).rejects.toThrow('Team alias already exists');
   });
 });
 

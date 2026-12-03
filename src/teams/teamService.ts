@@ -4,7 +4,31 @@ import { prisma } from '../prisma.js';
 import { cleanupTeamContainers } from '../projects/containerService.js';
 import { ConflictError } from '../utils/AppError.js';
 import { getHighestAccessEnrollment } from '../utils/authorizationHelpers.js';
-import { resolveUniqueTeamAlias } from '../utils/teamAlias.js';
+import {
+  normalizeTeamNameKey,
+  resolveUniqueTeamAlias,
+} from '../utils/teamAlias.js';
+
+/**
+ * Prisma unique-constraint error (P2002). Checked structurally so it works
+ * with both the generated client error and test doubles.
+ */
+const isUniqueConstraintError = (
+  error: unknown,
+): error is { code: string; meta?: { target?: string[] } } =>
+  typeof error === 'object' &&
+  error !== null &&
+  'code' in error &&
+  (error as { code?: string }).code === 'P2002';
+
+const uniqueConstraintConflict = (error: {
+  meta?: { target?: string[] };
+}): ConflictError => {
+  const target = error.meta?.target ?? [];
+  return target.includes('alias')
+    ? new ConflictError('Team alias already exists')
+    : new ConflictError('Team name already exists');
+};
 
 /**
  * Check if a team name already exists (case-insensitive).
@@ -104,28 +128,38 @@ export const createTeamWithMembers = async (
   // Ensure all members are enrolled
   const memberUserIds = await ensureUsersEnrolled(memberEmails, courseOfferingId);
 
-  // Create team
-  const team = await prisma.team.create({
-    data: {
-      name,
-      alias,
-      courseOfferingId,
-      members: {
-        create: memberUserIds.map((userId) => ({
-          userId,
-        })),
+  // Create team. The unique index on nameKey (and alias) closes the
+  // check-then-create race; map a lost race to 409 instead of 500.
+  let team;
+  try {
+    team = await prisma.team.create({
+      data: {
+        name,
+        nameKey: normalizeTeamNameKey(name),
+        alias,
+        courseOfferingId,
+        members: {
+          create: memberUserIds.map((userId) => ({
+            userId,
+          })),
+        },
       },
-    },
-    include: {
-      members: {
-        include: {
-          user: {
-            select: { id: true, email: true },
+      include: {
+        members: {
+          include: {
+            user: {
+              select: { id: true, email: true },
+            },
           },
         },
       },
-    },
-  });
+    });
+  } catch (error) {
+    if (isUniqueConstraintError(error)) {
+      throw uniqueConstraintConflict(error);
+    }
+    throw error;
+  }
 
   return team;
 };
@@ -170,36 +204,48 @@ export const updateTeamWithMembers = async (
   }
 
   let newAlias: string | undefined;
+  let newNameKey: string | undefined;
   if (name && name.toLowerCase().trim() !== team.name.toLowerCase().trim()) {
+    newNameKey = normalizeTeamNameKey(name);
     newAlias = await resolveUniqueTeamAlias(prisma, name, teamId);
   }
 
-  // Update team
-  const updatedTeam = await prisma.team.update({
-    where: { id: teamId },
-    data: {
-      ...(name && { name }),
-      ...(newAlias !== undefined && { alias: newAlias }),
-      ...(hallOfFame !== undefined && { hallOfFame }),
-      ...(memberUserIds && {
+  // Update team. The unique index on nameKey (and alias) closes the
+  // check-then-create race; map a lost race to 409 instead of 500.
+  let updatedTeam;
+  try {
+    updatedTeam = await prisma.team.update({
+      where: { id: teamId },
+      data: {
+        ...(name && { name }),
+        ...(newNameKey !== undefined && { nameKey: newNameKey }),
+        ...(newAlias !== undefined && { alias: newAlias }),
+        ...(hallOfFame !== undefined && { hallOfFame }),
+        ...(memberUserIds && {
+          members: {
+            deleteMany: {},
+            create: memberUserIds.map((userId) => ({
+              userId,
+            })),
+          },
+        }),
+      },
+      include: {
         members: {
-          deleteMany: {},
-          create: memberUserIds.map((userId) => ({
-            userId,
-          })),
-        },
-      }),
-    },
-    include: {
-      members: {
-        include: {
-          user: {
-            select: { id: true, email: true },
+          include: {
+            user: {
+              select: { id: true, email: true },
+            },
           },
         },
       },
-    },
-  });
+    });
+  } catch (error) {
+    if (isUniqueConstraintError(error)) {
+      throw uniqueConstraintConflict(error);
+    }
+    throw error;
+  }
 
   return updatedTeam;
 };

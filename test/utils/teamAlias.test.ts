@@ -4,9 +4,16 @@ import {
   baseTeamAliasFromName,
   dockerDeploymentSlugForTeam,
   legacyDockerSlugFromTeamName,
+  normalizeTeamNameKey,
   resolveUniqueTeamAlias,
   sanitizeTeamNameForAliasSegment,
 } from '../../src/utils/teamAlias.js';
+
+describe('normalizeTeamNameKey', () => {
+  it('lowercases and trims the name', () => {
+    expect(normalizeTeamNameKey('  Cornell Coders  ')).toBe('cornell coders');
+  });
+});
 
 describe('sanitizeTeamNameForAliasSegment', () => {
   it('normalizes casing, whitespace, and strips invalid chars', () => {
