@@ -1,6 +1,7 @@
 import { PROJECT_STATUS } from '../constants/projectStatus.js';
 import { docker } from '../docker.js';
 import { prisma } from '../prisma.js';
+import { ConflictError } from '../utils/AppError.js';
 import { buildContainerEnv } from './projectContainerEnv.js';
 import {
   getContainerDataFilePath,
@@ -58,6 +59,17 @@ export async function runProjectContainer(params: {
     if (runningProject.containerId) {
       try {
         const container = docker.getContainer(runningProject.containerId);
+        const containerInfo = await container.inspect();
+        const ownerTeamId =
+          containerInfo.Config.Labels?.['showcase.teamId'] ?? null;
+
+        if (ownerTeamId && ownerTeamId !== String(teamId)) {
+          console.warn(
+            `Refusing to stop container ${runningProject.containerId}: owned by team ${ownerTeamId}`,
+          );
+          continue;
+        }
+
         await container.stop();
         await prisma.project.update({
           where: { id: runningProject.id },
@@ -78,19 +90,38 @@ export async function runProjectContainer(params: {
     }
   }
 
+  // Container names are global to the Docker daemon. Only replace an existing
+  // container when it belongs to this team; otherwise a name collision would
+  // silently take down another team's deployment.
   try {
     const existingContainer = docker.getContainer(containerName);
-    await existingContainer.stop();
-    console.log(`Stopped existing container: ${containerName}`);
-  } catch {
-    // Continue if container doesn't exist or already stopped
-  }
-  try {
-    const existingContainer = docker.getContainer(containerName);
-    await existingContainer.remove();
-    console.log(`Removed existing container: ${containerName}`);
-  } catch {
-    // Continue if remove fails
+    const existingInfo = await existingContainer.inspect();
+    const ownerTeamId =
+      existingInfo.Config.Labels?.['showcase.teamId'] ?? null;
+
+    if (ownerTeamId && ownerTeamId !== String(teamId)) {
+      throw new ConflictError(
+        `Container name "${containerName}" is already used by another team`,
+        { containerName, ownerTeamId, teamId },
+      );
+    }
+
+    try {
+      await existingContainer.stop();
+      console.log(`Stopped existing container: ${containerName}`);
+    } catch {
+      // Continue if container doesn't exist or is already stopped
+    }
+    try {
+      await existingContainer.remove();
+      console.log(`Removed existing container: ${containerName}`);
+    } catch {
+      // Continue if remove fails
+    }
+  } catch (error) {
+    if ((error as { statusCode?: number }).statusCode !== 404) {
+      throw error;
+    }
   }
 
   await ensureProjectsNetwork();
@@ -100,8 +131,14 @@ export async function runProjectContainer(params: {
     Image: imageHash,
     name: containerName,
     Env: containerEnv,
+    Labels: {
+      'showcase.teamId': String(teamId),
+      'showcase.projectId': String(projectId),
+      'showcase.alias': projectAlias ?? containerName,
+    },
     HostConfig: {
       AutoRemove: false,
+      RestartPolicy: { Name: 'unless-stopped' },
       NetworkMode: PROJECTS_NETWORK,
       Memory: 800 * 1024 * 1024,
       Binds: dataFile

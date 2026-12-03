@@ -5,69 +5,122 @@ import { PROJECT_STATUS } from '../constants/projectStatus.js';
 import { docker } from '../docker.js';
 import { prisma } from '../prisma.js';
 
-/**
- * Check the status of a container and update project status if needed
- * Returns true if the container is running, false otherwise
- */
-const checkContainerStatus = async (project: {
+type ProjectContainerRef = {
   id: number;
+  status: string;
   containerId: string | null;
   containerName: string | null;
-}): Promise<boolean> => {
-  if (!project.containerId) {
-    // No container ID, mark as stopped
-    await prisma.project.update({
-      where: { id: project.id },
-      data: {
-        status: PROJECT_STATUS.STOPPED,
-        stoppedAt: new Date(),
-        lastCheckedAt: new Date(),
-      },
-    });
-    return false;
+};
+
+/** Docker stores names with a leading slash; the API accepts them without. */
+const normalizeContainerName = (name: string | null): string | null => {
+  if (!name) {
+    return null;
   }
+  return name.startsWith('/') ? name.slice(1) : name;
+};
+
+/**
+ * Resolve a project's Docker container by ID first, then by name.
+ *
+ * The stored containerId can go stale (container recreated outside the
+ * backend, restored database, host migration). Docker is the source of truth,
+ * so fall back to the expected container name before deciding it is gone.
+ *
+ * Returns null when neither reference resolves. Throws on unexpected Docker
+ * errors so callers do not mark a project stopped because of a transient
+ * daemon problem.
+ */
+const resolveProjectContainer = async (project: ProjectContainerRef) => {
+  const references = [
+    project.containerId,
+    normalizeContainerName(project.containerName),
+  ].filter((reference): reference is string => Boolean(reference));
+
+  for (const reference of references) {
+    try {
+      const container = docker.getContainer(reference);
+      const containerInfo = await container.inspect();
+      return { container, containerInfo };
+    } catch (error) {
+      if ((error as { statusCode?: number }).statusCode !== 404) {
+        throw error;
+      }
+    }
+  }
+
+  return null;
+};
+
+/**
+ * Check the status of a container and update project status if needed.
+ *
+ * Docker is authoritative: if a container with the project's expected ID or
+ * name is running, the project is marked running and the stored containerId /
+ * containerName are repaired. A project is only marked stopped when no running
+ * container can be found. `stoppedAt` is stamped only on the running -> stopped
+ * transition, so repeated backoff checks do not make old stops look recent.
+ *
+ * Returns true if the container is running, false otherwise.
+ */
+const checkContainerStatus = async (
+  project: ProjectContainerRef,
+): Promise<boolean> => {
+  let resolved: Awaited<ReturnType<typeof resolveProjectContainer>>;
 
   try {
-    const container = docker.getContainer(project.containerId);
-    const containerInfo = await container.inspect();
-
-    // Check if container is actually running
-    const isRunning = containerInfo.State.Running === true;
-
-    if (!isRunning) {
-      // Container exists but is not running, update status
-      await prisma.project.update({
-        where: { id: project.id },
-        data: {
-          status: PROJECT_STATUS.STOPPED,
-          stoppedAt: new Date(),
-          lastCheckedAt: new Date(),
-        },
-      });
-    }
-    
-    return isRunning;
+    resolved = await resolveProjectContainer(project);
   } catch (error) {
-    // Container doesn't exist or can't be accessed
-    if ((error as { statusCode?: number }).statusCode === 404) {
-      // Container not found, mark as stopped
-      await prisma.project.update({
-        where: { id: project.id },
-        data: {
-          status: PROJECT_STATUS.STOPPED,
-          stoppedAt: new Date(),
-          lastCheckedAt: new Date(),
-        },
-      });
-    } else {
-      // Other error, log it but don't update status
-      console.error(
-        `Error checking container for project ${project.id}:`,
-        error instanceof Error ? error.message : 'Unknown error',
-      );
-    }
+    // Docker could not be reached or returned an unexpected error. Do not
+    // change the stored status based on an inconclusive check.
+    console.error(
+      `Error checking container for project ${project.id}:`,
+      error instanceof Error ? error.message : 'Unknown error',
+    );
     return false;
   }
+
+  if (resolved && resolved.containerInfo.State.Running === true) {
+    const containerInfo = resolved.containerInfo;
+
+    // Self-heal stale references and projects that were marked stopped while
+    // their container was still alive.
+    if (
+      project.status !== PROJECT_STATUS.RUNNING ||
+      project.containerId !== containerInfo.Id ||
+      normalizeContainerName(project.containerName) !==
+        normalizeContainerName(containerInfo.Name)
+    ) {
+      await prisma.project.update({
+        where: { id: project.id },
+        data: {
+          status: PROJECT_STATUS.RUNNING,
+          containerId: containerInfo.Id,
+          containerName: containerInfo.Name,
+          stoppedAt: null,
+          failedCheckCount: 0,
+          lastCheckedAt: new Date(),
+        },
+      });
+    }
+
+    return true;
+  }
+
+  const wasAlreadyStopped = project.status === PROJECT_STATUS.STOPPED;
+
+  await prisma.project.update({
+    where: { id: project.id },
+    data: {
+      status: PROJECT_STATUS.STOPPED,
+      // Preserve the original stop time; only stamp it on a running -> stopped
+      // transition so the UI does not show a fresh time on every backoff check.
+      ...(wasAlreadyStopped ? {} : { stoppedAt: new Date() }),
+      lastCheckedAt: new Date(),
+    },
+  });
+
+  return false;
 };
 
 /**
@@ -124,6 +177,7 @@ const checkStoppedProjects = async () => {
       },
       select: {
         id: true,
+        status: true,
         containerId: true,
         containerName: true,
         lastCheckedAt: true,
@@ -144,18 +198,9 @@ const checkStoppedProjects = async () => {
     for (const project of projectsToCheck) {
       try {
         const isRunning = await checkContainerStatus(project);
-        
+
         if (isRunning) {
-          // Project is back online! Update status and reset backoff
-          await prisma.project.update({
-            where: { id: project.id },
-            data: {
-              status: PROJECT_STATUS.RUNNING,
-              stoppedAt: null,
-              failedCheckCount: 0,
-              lastCheckedAt: new Date(),
-            },
-          });
+          // checkContainerStatus already reconciled the row and reset backoff.
           console.log(`Project ${project.id} is back online!`);
         } else {
           // Still stopped, increment failed check count for backoff
@@ -191,6 +236,7 @@ const checkRunningProjects = async () => {
       },
       select: {
         id: true,
+        status: true,
         containerId: true,
         containerName: true,
       },
@@ -344,6 +390,7 @@ export const pruneUntaggedProjects = async (): Promise<{
       select: {
         id: true,
         containerId: true,
+        containerName: true,
         imageHash: true,
         dataFile: true,
       },
@@ -353,14 +400,59 @@ export const pruneUntaggedProjects = async (): Promise<{
 
     // Prune each project
     const results = await Promise.allSettled(
-      projectsToPrune.map(async (project: { id: number; containerId: string | null; imageHash: string | null; dataFile: string | null }) => {
+      projectsToPrune.map(async (project: { id: number; containerId: string | null; containerName: string | null; imageHash: string | null; dataFile: string | null }) => {
         const errors: string[] = [];
 
-        const containerProtected = project.containerId && protectedContainers.has(project.containerId);
+        // Docker is authoritative: never prune a container that is actually
+        // running, even if the database still says the project is stopped.
+        let resolvedContainer: Awaited<ReturnType<typeof resolveProjectContainer>> = null;
+        try {
+          resolvedContainer = await resolveProjectContainer({
+            id: project.id,
+            status: PROJECT_STATUS.STOPPED,
+            containerId: project.containerId,
+            containerName: project.containerName,
+          });
+        } catch (error) {
+          errors.push(
+            `Failed to inspect container before pruning: ${
+              error instanceof Error ? error.message : 'Unknown error'
+            }`,
+          );
+          return errors;
+        }
 
-        if (project.containerId && !containerProtected) {
+        if (resolvedContainer?.containerInfo.State.Running === true) {
+          await prisma.project.update({
+            where: { id: project.id },
+            data: {
+              status: PROJECT_STATUS.RUNNING,
+              containerId: resolvedContainer.containerInfo.Id,
+              containerName: resolvedContainer.containerInfo.Name,
+              stoppedAt: null,
+              failedCheckCount: 0,
+              lastCheckedAt: new Date(),
+            },
+          });
+          console.log(
+            `Skipped pruning project ${project.id}: container is running`,
+          );
+          return [];
+        }
+
+        const resolvedContainerId =
+          resolvedContainer?.containerInfo.Id ?? project.containerId;
+        const containerProtected =
+          Boolean(
+            resolvedContainerId && protectedContainers.has(resolvedContainerId),
+          ) ||
+          Boolean(project.containerId && protectedContainers.has(project.containerId));
+
+        if (resolvedContainerId && !containerProtected) {
           try {
-            const container = docker.getContainer(project.containerId);
+            const container =
+              resolvedContainer?.container ??
+              docker.getContainer(resolvedContainerId);
             try {
               await container.stop();
             } catch {
@@ -564,9 +656,13 @@ export const startProjectPruner = () => {
   // "0 0 2 * * *" means at 2:00:00 AM every day
   const cronExpression = '0 0 2 * * *';
 
-  pruneTask = cron.schedule(cronExpression, async () => {
-    await pruneUntaggedProjects();
-  });
+  pruneTask = cron.schedule(
+    cronExpression,
+    async () => {
+      await pruneUntaggedProjects();
+    },
+    { timezone: 'America/New_York' },
+  );
 
   pruneTask.start();
   console.log('Project pruning cron job started (daily at 2 AM)');
